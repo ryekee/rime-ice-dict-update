@@ -16,7 +16,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """rimeup — update Rime dictionaries from the iDvel/rime-ice upstream."""
 from collections import namedtuple
-import unicodedata
 import os
 import hashlib
 import tempfile
@@ -29,12 +28,25 @@ import json
 import re
 import stat
 from contextlib import contextmanager
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import yaml
+import rimeup_squirrel as squirrel
+import rimeup_update
+import rimeup_paths
+from rimeup_ui import display_width, divider, render_local, render_table
 
 Entry = namedtuple("Entry", ["text", "code", "weight"])
 ParsedDict = namedtuple("ParsedDict", ["header", "meta", "entries"])
+TextTable = namedtuple("TextTable", ["header", "directives", "rows"])
+
+# Generated runtime data only. Never glob user phrases or OpenCC configuration.
+MIXED_TABLES = {
+    f"en_dicts/cn_en{suffix}.txt"
+    for suffix in ("", "_abc", "_double_pinyin", "_flypy", "_jiajia", "_mspy", "_sogou", "_ziguang")
+}
+TEXT_TABLES = MIXED_TABLES | {"opencc/emoji.txt", "opencc/others.txt"}
 
 # M9: module constant for the local-only section marker used in merge output
 LOCAL_ENTRIES_MARKER = "# === rimeup 保留的本地词条 ==="
@@ -126,8 +138,17 @@ def parse_dict(text):
     if not isinstance(imports, list) or any(not isinstance(s, str) or not s for s in imports):
         raise ParseError("import_tables 必须是词典名称列表")
 
-    entries = []
-    for line in lines[term + 1:]:
+    entries = [Entry(*row) for row in _entry_rows(lines[term + 1:], columns)]
+    return ParsedDict(header=header, meta=meta, entries=entries)
+
+
+def _entry_rows(lines, columns):
+    # Share the same validation between inventory and merge. Inventory streams
+    # rows without holding a million Entry instances for the Tencent dictionary.
+    text_index = columns.index("text")
+    code_index = columns.index("code") if "code" in columns else len(columns)
+    weight_index = columns.index("weight") if "weight" in columns else len(columns)
+    for line in lines:
         stripped = line.strip()
         if stripped == "# no comment":
             raise ParseError("暂不支持 # no comment 指令，已停止以避免丢失以 # 开头的词条")
@@ -138,14 +159,12 @@ def parse_dict(text):
         parts = line.rstrip("\n").split("\t")
         if len(parts) > len(columns):
             raise ParseError("词条列数超过 columns 定义")
-        values = dict(zip(columns, parts))
-        text_ = values.get("text", "")
-        code = values.get("code") or None
-        weight = values.get("weight") or None
-        if not text_.strip() or (weight is not None and not re.fullmatch(r"\d+(?:\.\d+)?%?", weight)):
+        text_ = parts[text_index] if text_index < len(parts) else ""
+        code = parts[code_index] if code_index < len(parts) else None
+        weight = parts[weight_index] if weight_index < len(parts) else None
+        if not text_.strip() or (weight and not weight.isdecimal() and not re.fullmatch(r"\d+(?:\.\d+)?%?", weight)):
             raise ParseError("词条文本为空或词频格式无效")
-        entries.append(Entry(text_, code, weight))
-    return ParsedDict(header=header, meta=meta, entries=entries)
+        yield text_, code or None, weight or None
 
 
 def compare(local_entries, upstream_entries):
@@ -154,6 +173,70 @@ def compare(local_entries, upstream_entries):
     n_new = len(ukeys - lkeys)
     n_local_only = len(lkeys - ukeys)
     return n_new, n_local_only
+
+
+def parse_table(rel, text):
+    """Keep raw rows. Mixed tables can have several codes per phrase.
+
+    OpenCC maps one key to a whole list, including literal tabs (e.g. 'tab').
+    """
+    mixed = rel in MIXED_TABLES
+    header, directives, rows = [], [], {}
+    for line in _normalize_newlines(text).split("\n"):
+        if mixed and line.startswith("#"):
+            if rows:
+                raise ParseError("混输词条区不能包含注释")
+            header.append(line)
+            if line.startswith("#@"):
+                directives.append(line)
+            continue
+        if not line:
+            continue
+        word, _, value = line.partition("\t")
+        if not word.strip() or not value.strip():
+            raise ParseError("文本词表需要非空的键和值")
+        if mixed:
+            code, sep, weight = value.partition("\t")
+            if not code.strip() or (sep and not re.fullmatch(r"[0-9]+", weight)):
+                raise ParseError("混输编码或权重无效")
+            key = (word, code)
+        else:
+            key = word
+        if key in rows:
+            raise ParseError("文本词表有重复的键")
+        rows[key] = line
+    if not rows:
+        raise ParseError("文本词表为空")
+    return TextTable(header, directives, rows)
+
+
+def merge_table(rel, up_text, local_text, base_text, mode):
+    up = parse_table(rel, up_text)
+    if mode == "overwrite" or local_text is None:
+        return up_text
+    local = parse_table(rel, local_text)
+    if _same_data(local, up):
+        return local_text
+    if base_text is None:
+        raise MissingBaselineError("缺少基线，请提供对应历史版本的文本词表")
+    base = parse_table(rel, base_text)
+    if _same_data(up, base):
+        return local_text
+    if local == base:
+        return up_text
+    if local.directives != base.directives and up.directives not in (base.directives, local.directives):
+        raise UpdateError("混输词表头部在本地和上游同时修改")
+    header = local.header if local.header != base.header and up.directives == base.directives else up.header
+    # Preserve local edits and deletions. Start from upstream order, then add local-only keys.
+    rows = up.rows.copy()
+    for key in base.rows.keys() - local.rows.keys():
+        rows.pop(key, None)
+    for key, line in local.rows.items():
+        if line != base.rows.get(key):
+            rows[key] = line
+    merged = "\n".join([*header, *rows.values()]) + "\n"
+    parse_table(rel, merged)
+    return merged
 
 
 def _entry_groups(entries):
@@ -236,44 +319,6 @@ def merge_header(up, local, baseline):
     return "---\n" + yaml.safe_dump(merged, allow_unicode=True, sort_keys=False) + "...\n"
 
 
-def display_width(s):
-    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in s)
-
-
-def _pad(s, width):
-    return s + " " * max(0, width - display_width(s))
-
-
-def render_table(rows, head_info):
-    headers = ["词库", "本地版本", "上游版本", "状态", "上游新增", "本地独有"]
-
-    def cell(r):
-        n_new = f"+{r['n_new']}" if r["n_new"] not in (None, 0) else "-"
-        n_local = str(r["n_local"]) if r["n_local"] not in (None, 0) else "-"
-        return [r["name"], r["local_ver"], r["up_ver"], r["status"], n_new, n_local]
-
-    table = [headers] + [cell(r) for r in rows]
-    widths = [max(display_width(row[i]) for row in table) for i in range(len(headers))]
-    lines = []
-    if head_info:
-        lines.append(f"上游 HEAD: {head_info['sha']}  {head_info['date']}  {head_info['subject']}")
-        lines.append("")
-    for row in table:
-        lines.append("  ".join(_pad(row[i], widths[i]) for i in range(len(headers))))
-
-    # Summary line (spec §9)
-    n_total = len(rows)
-    n_updated = sum(1 for r in rows if r["status"].startswith("有更新"))
-    n_same = sum(1 for r in rows if r["status"] == "相同")
-    n_local_only = sum(1 for r in rows if r["status"] == "本地独有")
-    n_upstream_new = sum(1 for r in rows if r["status"] == "上游新文件")
-    lines.append(
-        f"共 {n_total} 个词库：{n_updated} 个有更新，{n_same} 个相同，"
-        f"{n_local_only} 个本地独有，{n_upstream_new} 个上游新文件。"
-    )
-    return "\n".join(lines) + "\n"
-
-
 def _read(path):
     with open(path, encoding="utf-8") as f:
         return f.read()
@@ -293,6 +338,7 @@ def find_dict_files(root):
         for name in os.listdir(d):
             if name.endswith(".dict.yaml") and os.path.isfile(os.path.join(d, name)):
                 rels.append(os.path.join(sub, name) if sub else name)
+    rels.extend(rel for rel in TEXT_TABLES if (Path(root) / rel).is_file())
     return sorted(rels)
 
 
@@ -323,15 +369,162 @@ def dict_stats(local_path, up_path):
     return lp.meta.get("version", "?"), up.meta.get("version", "?"), n_new, n_local
 
 
-def _safe_version(path):
-    """Return the version metadata string from a dict file, or '?' on ParseError.
+def _same_data(a, b):
+    if isinstance(a, TextTable):
+        return a.directives == b.directives and list(a.rows.items()) == list(b.rows.items())
+    return a.meta == b.meta and a.entries == b.entries
 
-    C2: used in all non-updated branches so a malformed file never aborts the table.
-    """
+
+def _describe_difference(item, baseline_dir):
+    rel = item["name"]
+    parse = (lambda text: parse_table(rel, text)) if rel in TEXT_TABLES else parse_dict
+    local = parse(_read(item["local_path"]))
+    up = parse(_read(item["up_path"]))
+    if rel in TEXT_TABLES:
+        lv = uv = "—"
+    else:
+        lv, uv = local.meta["version"], up.meta["version"]
+    if _same_data(local, up):
+        return lv, uv, "相同", 0, 0, _count(local), _count(up)
+    baseline = _safe_path(baseline_dir, rel)
+    status = "有更新"
+    if baseline.is_file() and _same_data(up, parse(_read(baseline))):
+        status = "本地定制"
+    if rel in TEXT_TABLES:
+        counts = len(up.rows.keys() - local.rows.keys()), len(local.rows.keys() - up.rows.keys())
+    else:
+        counts = compare(local.entries, up.entries)
+    return lv, uv, status, *counts, _count(local), _count(up)
+
+
+def _count(parsed):
+    return len(parsed.rows) if isinstance(parsed, TextTable) else len(parsed.entries)
+
+
+def _file_stats(rel, path, imports=None):
+    """Count physical entries, excluding metadata, comments and imported tables."""
+    if rel in TEXT_TABLES:
+        return "—", _count(parse_table(rel, _read(path)))
+    with open(path, encoding="utf-8") as stream:
+        header = []
+        for line in stream:
+            header.append(line)
+            if line.strip() == "...":
+                break
+        parsed = parse_dict("".join(header))
+        if imports is not None and parsed.meta.get("import_tables"):
+            imports[rel] = [name + ".dict.yaml" for name in parsed.meta["import_tables"]]
+        count = sum(1 for _ in _entry_rows(stream, _columns(parsed.meta)))
+    return parsed.meta["version"], count
+
+
+def _local_report(root):
+    names = find_dict_files(root)
+    if not names:
+        print("此目录中没有可识别的词库。")
+        return 0
+    print(f"本机词库  {root}", flush=True)
+    rows, errors, imports = [], [], {}
+    for rel in names:
+        row = dict(name=rel, count=None, version="—", mtime=None)
+        try:
+            path = _safe_path(root, rel)
+            row["mtime"] = path.stat().st_mtime
+            row["version"], row["count"] = _file_stats(rel, path, imports)
+        except (UpdateError, OSError, UnicodeError) as exc:
+            errors.append(f"{rel}  {exc}")
+        rows.append(row)
+    print(render_local(rows))
+    # Entry-point dictionaries often contain zero rows of their own.
+    counts = {r["name"]: r["count"] for r in rows}
+    for name in imports:
+        pending, related = [name], set()
+        while pending:
+            rel = pending.pop()
+            if rel not in related:
+                related.add(rel)
+                pending.extend(imports.get(rel, []))
+        if all(counts.get(rel) is not None for rel in related):
+            total = sum(counts[rel] for rel in related)
+            print(f"  {name}  含 {len(related) - 1} 个引用表，共 {total:,} 条")
+    for error in errors:
+        print(error, file=sys.stderr)
+    return int(bool(errors))
+
+
+def _commit_dates(repo, cache, head, names):
+    """A shallow checkout cannot give per-file dates. Fetch history without blobs."""
+    if not head or head["sha"] == "?" or not names:
+        return {}
+    sha = head["sha"]
+    git_dir = Path(cache) / ".git"
+    saved = git_dir / "rimeup-dates.json"
     try:
-        return parse_dict(_read(path)).meta.get("version", "?")
-    except ParseError:
-        return "?"
+        if saved.is_file() and not saved.is_symlink():
+            data = json.loads(saved.read_text(encoding="utf-8"))
+            if data["commit"] == sha and all(isinstance(data["dates"][n], int) for n in names):
+                return data["dates"]
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+
+    def history(directory):
+        log = _run(["git", "-C", str(directory), "log", "--no-renames", "--format=@%ct",
+                    "--name-only", sha, "--", *names]).stdout
+        dates = {}
+        timestamp = None
+        for line in log.splitlines():
+            if line.startswith("@") and line[1:].isdigit():
+                timestamp = int(line[1:])
+            elif line in names and timestamp is not None:
+                dates.setdefault(line, timestamp)
+        return dates
+
+    try:
+        if (git_dir / "shallow").exists():
+            if _repo_identity(repo) != _repo_identity(UPSTREAM_REPO):
+                print("自定义仓库缺少完整历史，逐文件提交日期显示为 —。", file=sys.stderr)
+                return {}
+            with tempfile.TemporaryDirectory(prefix="rimeup-dates-") as tmp:
+                _run(["git", "clone", "--bare", "--single-branch", "--no-tags",
+                      "--filter=blob:none", repo, tmp])
+                dates = history(tmp)
+        else:
+            dates = history(cache)
+    except (OSError, subprocess.SubprocessError):
+        print("无法取得逐文件提交时间，缺失日期显示为 —。", file=sys.stderr)
+        return {}
+    if git_dir.is_dir() and not saved.is_symlink():
+        try:
+            atomic_write(str(saved), json.dumps({"commit": sha, "dates": dates}))
+        except OSError:
+            pass  # Fresh dates can still be displayed without a writable cache.
+    return dates
+
+
+def _comparison_rows(discovered, baseline_dir, dates):
+    rows = []
+    for d in discovered:
+        rel, status = d["name"], d["status"]
+        row = dict(name=rel, status=STATUS_LABEL[status], local_ver="—", up_ver="—",
+                   local_count=None, up_count=None, n_new=None, n_local=None,
+                   local_time=None, up_time=dates.get(rel))
+        try:
+            if status != "upstream_new":
+                row["local_time"] = os.stat(d["local_path"]).st_mtime
+            if status == "updated":
+                (row["local_ver"], row["up_ver"], row["status"], row["n_new"], row["n_local"],
+                 row["local_count"], row["up_count"]) = _describe_difference(d, baseline_dir)
+            elif status == "upstream_new":
+                row["up_ver"], row["up_count"] = _file_stats(rel, d["up_path"])
+            else:
+                row["local_ver"], row["local_count"] = _file_stats(rel, d["local_path"])
+                if status == "same":
+                    row["up_ver"], row["up_count"] = row["local_ver"], row["local_count"]
+        except (ParseError, UnicodeError) as exc:
+            row["error"] = str(exc)
+            row["status"] += "(解析失败)"
+        rows.append(row)
+    return rows
 
 
 def discover_dicts(local_dir, upstream_dir):
@@ -435,6 +628,29 @@ def _safe_path(root, rel):
     return target
 
 
+def _merge_dictionary(up_text, local_text, base_text, mode):
+    up = parse_dict(up_text)
+    if mode == "overwrite" or local_text is None:
+        return up_text
+    if _normalize_newlines(local_text) == _normalize_newlines(up_text):
+        return local_text
+    local = parse_dict(local_text)
+    if _same_data(local, up):
+        return local_text
+    if base_text is None:
+        raise MissingBaselineError("缺少基线。请提供历史基线，或明确选择 --overwrite；未修改任何词库")
+    base = parse_dict(base_text)
+    header = merge_header(up, local, base)
+    if _same_data(local, base):
+        # Preserve upstream comments and whitespace on unmodified dictionaries.
+        return up_text
+    if _same_data(up, base):
+        return local_text
+    merged = merge_incremental(header, up.entries, local.entries, base.entries)
+    parse_dict(merged)
+    return merged
+
+
 def prepare_update(rels, rime_dir, upstream_dir, baseline_dir, mode):
     """Build the complete plan in memory. This function never writes files."""
     writes = {"rime": {}, "baseline": {}}
@@ -455,20 +671,10 @@ def prepare_update(rels, rime_dir, upstream_dir, baseline_dir, mode):
             up_text = read(upstream_dir, rel)
             local_text = read(rime_dir, rel, True)
             base_text = read(baseline_dir, rel, True)
-            up = parse_dict(up_text)
-            if mode == "overwrite" or local_text is None:
-                merged = up_text
+            if rel in TEXT_TABLES:
+                merged = merge_table(rel, up_text, local_text, base_text, mode)
             else:
-                local = parse_dict(local_text)
-                if _normalize_newlines(local_text) == _normalize_newlines(up_text):
-                    merged = local_text
-                else:
-                    if base_text is None:
-                        raise MissingBaselineError("缺少基线。请提供历史基线，或明确选择 --overwrite；未修改任何词库")
-                    base = parse_dict(base_text)
-                    header = merge_header(up, local, base)
-                    merged = merge_incremental(header, up.entries, local.entries, base.entries)
-            parse_dict(merged)
+                merged = _merge_dictionary(up_text, local_text, base_text, mode)
             if merged != local_text:
                 writes["rime"][rel] = merged
             if up_text != base_text:
@@ -510,7 +716,8 @@ def prepare_update(rels, rime_dir, upstream_dir, baseline_dir, mode):
         visited.add(rel)
 
     for rel in rels:
-        visit(rel)
+        if rel not in TEXT_TABLES:
+            visit(rel)
     return writes, expected
 
 
@@ -574,6 +781,8 @@ def recover_transaction(rime_dir, baseline_dir, check_current=True):
         raise UpdateError("恢复记录状态无效，已停止")
     if manifest.get("status") != "committed":
         items = manifest["items"]
+        if manifest.get("deploy"):
+            squirrel.preflight(rime_dir)
         # Validate every recovery source before changing any destination.
         for item in items:
             target = _safe_path(roots[item["scope"]], item["rel"])
@@ -593,17 +802,22 @@ def recover_transaction(rime_dir, baseline_dir, check_current=True):
             elif target.exists():
                 target.unlink()
                 _sync_dir(str(target.parent))
+        if manifest.get("deploy"):
+            print("已恢复原词库和基线，正在重新部署原词库。")
+            squirrel.deploy(rime_dir)
     shutil.rmtree(journal)
     _sync_dir(rime_dir)
     return True
 
 
-def apply_transaction(writes, expected, rime_dir, baseline_dir, backup_dir):
+def apply_transaction(writes, expected, rime_dir, baseline_dir, backup_dir, deploy=False):
     """Back up, stage, and commit dictionaries and baselines as one recoverable batch."""
     roots = {"rime": str(Path(rime_dir).resolve()), "baseline": str(Path(baseline_dir).resolve())}
     journal = _safe_path(roots["rime"], JOURNAL)
     if journal.exists():
         raise UpdateError("发现未完成的更新，请先运行 rimeup --recover")
+    if deploy:
+        squirrel.preflight(rime_dir)
     for path, digest in expected.items():
         current = _sha256(path) if os.path.exists(path) else None
         if current != digest:
@@ -640,11 +854,22 @@ def apply_transaction(writes, expected, rime_dir, baseline_dir, backup_dir):
             atomic_write(str(target), (journal / item["new"]).read_bytes().decode("utf-8"))
             if _sha256(target) != item["new_sha256"]:
                 raise UpdateError(f"写入后校验失败：{target}")
+        if deploy:
+            manifest["deploy"] = True
+            atomic_write(str(journal / "manifest.json"), json.dumps(manifest, ensure_ascii=False))
+            try:
+                squirrel.deploy(rime_dir)
+            except (KeyboardInterrupt, squirrel.DeploymentPending) as exc:
+                raise squirrel.DeploymentPending(
+                    "无法确认部署已结束，已保留恢复记录。请等鼠须管停止部署后运行 rimeup --recover"
+                ) from exc
         manifest["status"] = "committed"
         atomic_write(str(journal / "manifest.json"), json.dumps(manifest, ensure_ascii=False))
+    except squirrel.DeploymentPending:
+        raise
     except BaseException:
         try:
-            recover_transaction(rime_dir, baseline_dir, check_current=False)
+            recover_transaction(rime_dir, baseline_dir)
         except Exception as recovery_error:
             raise UpdateError(f"更新失败，自动回退也失败；已保留 {journal}，请运行 --recover。{recovery_error}") from recovery_error
         raise
@@ -679,54 +904,122 @@ def _validate_directories(args):
                 raise UpdateError(f"{a} 与 {b} 不能相同或互相包含")
 
 
-def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    p = argparse.ArgumentParser(prog="rimeup", description="从 rime-ice 上游更新本地 Rime 词库")
-    p.add_argument("--rime-dir", default=os.environ.get("RIME_DIR", _default("~/Library/Rime")))
-    p.add_argument("--repo", default=UPSTREAM_REPO)
-    p.add_argument("--cache-dir", default=_default("~/.cache/rimeup/rime-ice"))
-    p.add_argument("--baseline-dir", help="历史上游基线目录；默认按 Rime 目录和上游仓库独立保存")
-    p.add_argument("--backup-dir",
-                   default=_default(f"~/Library/Application Support/rimeup/backups/{ts}"))
-    p.add_argument("--check", "-n", action="store_true", help="拉取并检查，不修改词库、基线或备份")
-    p.add_argument("--recover", action="store_true", help="恢复中断的更新，不拉取或更新词库")
-    # M7: --overwrite and --incremental are mutually exclusive
-    mode_group = p.add_mutually_exclusive_group()
-    mode_group.add_argument("--overwrite", action="store_true", help="整体覆盖更新")
-    mode_group.add_argument("--incremental", action="store_true", help="词条级增量合并")
-    args = p.parse_args(argv)
-    args.baseline_dir = args.baseline_dir or _baseline_default(args.rime_dir, args.repo)
-    if args.recover and (args.check or args.overwrite or args.incremental):
-        p.error("--recover 不能与检查或更新选项同时使用")
-    if not args.recover and shutil.which("git") is None:
-        print("错误：未找到 git，请先安装：brew install git", file=sys.stderr)
-        return 1
-
-    if not os.path.isdir(args.rime_dir):
-        print(f"错误：Rime 目录不存在：{args.rime_dir}", file=sys.stderr)
-        return 2
-
+def _release():
+    project = Path(__file__).with_name("pyproject.toml")
+    if project.is_file():
+        match = re.search(r'(?m)^version\s*=\s*"([0-9.]+)"', project.read_text(encoding="utf-8"))
+        if match:
+            return match[1]
     try:
-        _validate_directories(args)
-        if args.recover:
-            with _lock(os.path.join(args.rime_dir, ".rimeup.lock")):
-                restored = recover_transaction(args.rime_dir, args.baseline_dir)
-            print("已恢复中断的更新。" if restored else "没有需要恢复的更新。")
+        return version("rime-ice-dict-update")
+    except PackageNotFoundError:
+        return "dev"
+
+
+ERRORS = (UpdateError, squirrel.DeploymentError, OSError, ValueError, subprocess.SubprocessError)
+
+
+def _operation(options):
+    # Resolve these for each action, including after switching directories in the menu.
+    args = argparse.Namespace(**vars(options))
+    if not os.path.isdir(args.rime_dir):
+        print(f"Rime 目录不存在  {args.rime_dir}", file=sys.stderr)
+        return 2
+    if args.local:
+        return _local_report(args.rime_dir)
+    if not args.recover and shutil.which("git") is None:
+        print("未找到 git，请先安装 git（macOS 可用 brew install git）。", file=sys.stderr)
+        return 1
+    args.baseline_dir = args.baseline_dir or _baseline_default(args.rime_dir, args.repo)
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    args.backup_dir = args.backup_dir or _default(f"~/Library/Application Support/rimeup/backups/{ts}")
+    _validate_directories(args)
+    if args.recover:
+        with _lock(os.path.join(args.rime_dir, ".rimeup.lock")):
+            restored = recover_transaction(args.rime_dir, args.baseline_dir)
+        print("已恢复中断的更新。" if restored else "没有需要恢复的更新。")
+        return 0
+    if os.path.lexists(os.path.join(args.rime_dir, JOURNAL)):
+        raise UpdateError("发现未完成的更新。请先使用相同目录参数运行 rimeup --recover")
+    print(f"正在比对词库  {args.rime_dir}", flush=True)
+    with _lock(args.cache_dir + ".lock"):
+        return _execute(args)
+
+
+def _menu(args, release):
+    while True:
+        try:
+            divider(menu=True)
+            print(f"rimeup  {release}\n当前目录  {args.rime_dir}")
+            if not os.path.isdir(args.rime_dir):
+                print("此目录不可用，请选 4 切换目录。")
+            print("\n  1  查看本机词库\n  2  比对并更新词库\n  3  检查并更新 rimeup"
+                  "\n  4  管理 Rime 目录\n  0  退出\n")
+            choice = input("请选择 › ").strip().lower()
+            if choice in ("0", "q", "quit"):
+                return 0
+            if choice == "4":
+                args.rime_dir = rimeup_paths.choose(args.rime_dir, atomic_write, find_dict_files)
+                continue
+            divider()
+            if choice in ("1", "2"):
+                args.local = choice == "1"
+                _operation(args)
+            elif choice == "3":
+                if rimeup_update.run(release) == 10:
+                    return 0
+            else:
+                print("请输入 0 到 4 之间的编号。")
+        except ERRORS as exc:
+            print(f"操作未完成  {exc}", file=sys.stderr)
+        except EOFError:
             return 0
-        if os.path.lexists(os.path.join(args.rime_dir, JOURNAL)):
-            raise UpdateError("发现未完成的更新；请先使用相同目录参数运行 rimeup --recover")
-        with _lock(args.cache_dir + ".lock"):
-            if args.check:
-                return _execute(args)
-            with _lock(os.path.join(args.rime_dir, ".rimeup.lock")):
-                return _execute(args)
-    except (UpdateError, OSError, UnicodeError, ValueError, subprocess.SubprocessError) as exc:
+
+
+def main(argv=None):
+    release = _release()
+    p = argparse.ArgumentParser(prog="rimeup", description="从雾凇拼音更新词库。无参数运行打开菜单。")
+    p.add_argument("--version", action="version", version=f"%(prog)s {release}")
+    p.add_argument("--rime-dir", help="本次使用的 Rime 目录，优先于 RIME_DIR 和保存的目录")
+    p.add_argument("--repo", default=UPSTREAM_REPO, help="词库上游仓库，不影响工具更新来源")
+    p.add_argument("--cache-dir", default=_default("~/.cache/rimeup/rime-ice"), help="词库下载缓存目录")
+    p.add_argument("--baseline-dir", help="历史上游基线目录，默认按 Rime 目录和上游仓库独立保存")
+    p.add_argument("--backup-dir", help="备份位置，默认按更新时间新建")
+    p.add_argument("--check", "-n", action="store_true", help="只检查，不更新")
+    p.add_argument("--no-deploy", action="store_true", help="仅写入文件，跳过鼠须管自动部署和验证")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--local", action="store_true", help="离线查看本机词条数、版本和修改时间")
+    mode.add_argument("--self-update", action="store_true", help="检查并更新 rimeup，可配合 --check")
+    mode.add_argument("--recover", action="store_true", help="恢复中断的更新，不联网")
+    mode.add_argument("--overwrite", action="store_true", help="整体覆盖更新")
+    mode.add_argument("--incremental", action="store_true", help="词条级增量合并")
+    args = p.parse_args(argv)
+    if (args.recover or args.local) and (args.check or args.no_deploy):
+        p.error("--recover 或 --local 不能与 --check 或 --no-deploy 一起使用")
+    if args.self_update and args.no_deploy:
+        p.error("--self-update 不能与 --no-deploy 一起使用")
+    try:
+        if args.self_update:
+            result = rimeup_update.run(release, check_only=args.check)
+            return 0 if result == 10 else result
+        args.rime_dir = rimeup_paths.normalize(args.rime_dir) if args.rime_dir else rimeup_paths.default_path()
+        if args.local or args.check or args.incremental or args.overwrite or args.recover:
+            return _operation(args)
+        return _menu(args, release)
+    except ERRORS as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
     except (KeyboardInterrupt, EOFError):
         print("已取消。", file=sys.stderr)
         return 130
+
+
+def _inventory_snapshot(root):
+    snapshot = {}
+    for rel in find_dict_files(root):
+        info = _safe_path(root, rel).stat()
+        snapshot[rel] = (info.st_ino, info.st_size, info.st_mtime_ns)
+    return snapshot
 
 
 def _execute(args):
@@ -745,74 +1038,89 @@ def _execute(args):
         cache, head = args.cache_dir, {"sha": "?", "date": "?", "subject": "旧缓存，仅供检查"}
         stale = True
 
+    interactive = not (args.incremental or args.overwrite or args.check)
+    snapshot = _inventory_snapshot(args.rime_dir) if interactive else None
     discovered = discover_dicts(args.rime_dir, cache)
-    rows = []
-    invalid = False
-    for d in discovered:
-        if d["status"] == "updated":
-            try:
-                lv, uv, n_new, n_local = dict_stats(d["local_path"], d["up_path"])
-                status_label = STATUS_LABEL[d["status"]]
-            except (ParseError, UnicodeError):
-                lv = uv = "?"
-                n_new = n_local = None
-                status_label = "有更新(解析失败)"
-                invalid = True
-        elif d["status"] == "upstream_new":
-            # C2: use _safe_version so a malformed file returns '?' instead of crashing
-            lv, uv, n_new, n_local = "—", _safe_version(d["up_path"]), None, None
-            status_label = STATUS_LABEL[d["status"]]
-        elif d["status"] == "local_only":
-            # C2: use _safe_version so a malformed file returns '?' instead of crashing
-            lv, uv, n_new, n_local = _safe_version(d["local_path"]), "—", None, None
-            status_label = STATUS_LABEL[d["status"]]
-        else:  # same
-            # C2: use _safe_version so a malformed file returns '?' instead of crashing
-            v = _safe_version(d["local_path"])
-            lv, uv, n_new, n_local = v, v, None, None
-            status_label = STATUS_LABEL[d["status"]]
-        rows.append({"name": d["name"], "local_ver": lv, "up_ver": uv,
-                     "status": status_label, "n_new": n_new, "n_local": n_local})
+    names = [d["name"] for d in discovered if d["status"] != "local_only"]
+    dates = _commit_dates(args.repo, cache, head, names)
+    rows = _comparison_rows(discovered, args.baseline_dir, dates)
     print(render_table(rows, head))
-
-    updated = [d["name"] for d in discovered if d["status"] == "updated"]
+    invalid = any("error" in row and d["status"] in ("updated", "same")
+                  for row, d in zip(rows, discovered))
+    for row in rows:
+        if "error" in row:
+            print(f"{row['name']}  {row['error']}", file=sys.stderr)
+    updated = [row["name"] for row in rows if row["status"].startswith("有更新")]
+    auto_deploy = not args.no_deploy and squirrel.is_live_directory(args.rime_dir)
     if args.check:
         if not stale and (args.incremental or args.overwrite):
             common = [d["name"] for d in discovered if d["status"] in ("same", "updated")]
             plan, _ = prepare_update(common, args.rime_dir, cache, args.baseline_dir,
                                      "overwrite" if args.overwrite else "incremental")
+            if auto_deploy and plan["rime"]:
+                squirrel.preflight(args.rime_dir)
             print(f"预检通过：计划修改 {len(plan['rime'])} 个词库；未写入。")
             return 0
         return 1 if stale or invalid else 0
-
-    mode = "overwrite" if args.overwrite else "incremental" if args.incremental else None
-    if mode is None and not updated:
-        mode = "incremental"  # Identical files can safely seed their upstream baseline.
-    if mode is None:
-        print("\n[1] 覆盖更新   [2] 增量合并   [3] 不更新")
-        choice = input("请选择 [1/2/3]: ").strip()
-        mode = {"1": "overwrite", "2": "incremental", "3": "skip"}.get(choice, "skip")
-    if mode == "skip":
-        print("未做任何更改。")
-        return 0
 
     common = [d["name"] for d in discovered if d["status"] in ("same", "updated")]
     if not common:
         print("没有与上游对应的本地词库，未更新。")
         return 0
+    mode = "overwrite" if args.overwrite else "incremental" if args.incremental else None
+    if mode is None and not updated:
+        print("当前词库没有待合并的上游改动。")
+        if not any(not _safe_path(args.baseline_dir, name).exists() for name in common):
+            return 0
+        if input("此目录缺少历史基线。为相同词库建立基线？[y/N] › ").strip().lower() != "y":
+            return 0
+        divider()
+        mode = "seed"
+    if mode is None:
+        print(f"更新目录  {args.rime_dir}")
+        print("写入后将自动部署鼠须管。" if auto_deploy else "写入后需在目标输入法中手动部署。")
+        print("  1  增量合并，保留本机定制\n  2  覆盖所有与上游同名的词库\n  0  返回")
+        choice = input("选择更新方式 [0] › ").strip()
+        divider()
+        if choice == "1":
+            mode = "incremental"
+        elif choice == "2" and input("本机词库改动将被覆盖。输入 OVERWRITE 确认 › ").strip() == "OVERWRITE":
+            mode = "overwrite"
+        else:
+            print("已取消，词库未修改。")
+            return 0
+
+    with _lock(os.path.join(args.rime_dir, ".rimeup.lock")):
+        if os.path.lexists(os.path.join(args.rime_dir, JOURNAL)):
+            raise UpdateError("发现未完成的更新，请先运行 rimeup --recover")
+        if interactive and snapshot != _inventory_snapshot(args.rime_dir):
+            raise UpdateError("比对期间本机词库已更改，请重新比对")
+        current_identity = identity_path.read_text() if identity_path.exists() else None
+        if current_identity != identity_text:
+            raise UpdateError("比对期间基线来源发生变化，请重新比对")
+        return _apply(args, cache, common, mode, identity, identity_path, auto_deploy)
+
+
+def _apply(args, cache, common, mode, identity, identity_path, auto_deploy):
     writes, expected = prepare_update(common, args.rime_dir, cache, args.baseline_dir, mode)
-    if identity_text is None:
+    if mode == "seed" and writes["rime"]:
+        raise UpdateError("此操作需要修改本地词库，请先运行 rimeup --incremental --check")
+    if not identity_path.exists():
         writes["baseline"][".rimeup-source.json"] = json.dumps(identity, ensure_ascii=False)
         expected[str(identity_path)] = None
     if not any(writes.values()):
         print("没有需要写入的词库或基线。")
         return 0
-    apply_transaction(writes, expected, args.rime_dir, args.baseline_dir, args.backup_dir)
+    deploy = auto_deploy and bool(writes["rime"])
+    apply_transaction(writes, expected, args.rime_dir, args.baseline_dir, args.backup_dir, deploy=deploy)
 
+    if not writes["rime"]:
+        print("已保存增量基线，未修改本机词库。")
+        return 0
     print(f"\n已{'覆盖' if mode == 'overwrite' else '增量合并'}更新 {len(writes['rime'])} 个词库；基线已保存。")
     print(f"备份：{args.backup_dir}")
-    if writes["rime"]:
-        print("请在输入法菜单点「重新部署」让改动生效。")
+    if writes["rime"] and not deploy:
+        print("词库文件已更新，未自动部署。请手动重新部署使改动生效。")
     return 0
 
 

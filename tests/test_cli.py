@@ -101,7 +101,7 @@ def test_cli_incremental_second_run_no_reminder(tmp_path, writer, capsys):
 def test_missing_git_returns_nonzero_with_hint(tmp_path, capsys):
     """When git is not found, main() should return non-zero and print an install hint."""
     with patch("rimeup.shutil.which", return_value=None):
-        rc = rimeup.main(["--rime-dir", str(tmp_path)])
+        rc = rimeup.main(["--rime-dir", str(tmp_path), "--check"])
     assert rc != 0
     err = capsys.readouterr().err
     assert "git" in err
