@@ -355,11 +355,11 @@ def _content_equal(path_a, path_b):
 
     C1: compares newline-normalised content so CRLF-vs-LF identical files are 'same'.
     """
-    with open(path_a, encoding="utf-8") as f:
-        a = _normalize_newlines(f.read())
-    with open(path_b, encoding="utf-8") as f:
-        b = _normalize_newlines(f.read())
-    return a == b
+    try:
+        return _normalize_newlines(_read(path_a)) == _normalize_newlines(_read(path_b))
+    except UnicodeDecodeError:
+        # Let the comparison report the error on this file and show the other rows.
+        return False
 
 
 def dict_stats(local_path, up_path):
@@ -656,7 +656,7 @@ def prepare_update(rels, rime_dir, upstream_dir, baseline_dir, mode):
     writes = {"rime": {}, "baseline": {}}
     expected = {}
 
-    def read(root, rel, track=False):
+    def read(root, rel, track=False, *, overwrite_target=False):
         path = _safe_path(root, rel)
         data = path.read_bytes() if path.exists() else None
         if track:
@@ -664,12 +664,20 @@ def prepare_update(rels, rime_dir, upstream_dir, baseline_dir, mode):
             if str(path) in expected and expected[str(path)] != digest:
                 raise UpdateError(f"文件在检查期间发生变化，已停止：{path}")
             expected[str(path)] = digest
-        return data.decode("utf-8") if data is not None else None
+        if data is None:
+            return None
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if overwrite_target:
+                # The digest above still guards the original bytes for backup and rollback.
+                return None
+            raise ParseError(f"{path} 不是有效的 UTF-8 文件") from exc
 
     for rel in rels:
         try:
             up_text = read(upstream_dir, rel)
-            local_text = read(rime_dir, rel, True)
+            local_text = read(rime_dir, rel, True, overwrite_target=mode == "overwrite")
             base_text = read(baseline_dir, rel, True)
             if rel in TEXT_TABLES:
                 merged = merge_table(rel, up_text, local_text, base_text, mode)
