@@ -468,6 +468,46 @@ def test_explicit_overwrite_can_preflight_a_broken_local_file(trees):
     assert not trees[3].exists()
 
 
+def test_overwrite_backs_up_undecodable_local_bytes(trees, capsys):
+    local, up, base, backup = trees
+    name = "a.dict.yaml"
+    broken = b"---\nname: d\nversion: 1\n...\n\xe8\xaf"
+    (local / name).write_bytes(broken)
+
+    assert run_cli(trees, "--check") == 1
+    report = capsys.readouterr()
+    assert name in report.err and "b.dict.yaml" in report.out
+    assert run_cli(trees, "--incremental") == 1
+    assert run_cli(trees, "--overwrite", "--check") == 0
+    assert (local / name).read_bytes() == broken
+    assert not backup.exists()
+
+    assert run_cli(trees, "--overwrite") == 0
+    assert (backup / name).read_bytes() == broken
+    assert (local / name).read_bytes() == (base / name).read_bytes() == (up / name).read_bytes()
+
+
+def test_overwrite_still_detects_changes_to_undecodable_files(trees):
+    local, _, base, backup = trees
+    target = local / "a.dict.yaml"
+    target.write_bytes(b"\xff")
+    writes, expected = plan(trees, "overwrite")
+    target.write_bytes(b"\xfe")
+    with pytest.raises(r.UpdateError, match="发生变化"):
+        r.apply_transaction(writes, expected, local, base, backup)
+    assert target.read_bytes() == b"\xfe"
+    assert not backup.exists()
+
+
+def test_overwrite_rejects_undecodable_upstream(trees):
+    local, up, base, backup = trees
+    (up / "b.dict.yaml").write_bytes(b"\xff")
+    before = {p: p.read_bytes() for root in (local, base) for p in root.glob("*.yaml")}
+    assert run_cli(trees, "--overwrite") == 1
+    assert {p: p.read_bytes() for p in before} == before
+    assert not backup.exists()
+
+
 def test_update_does_not_touch_custom_config_or_userdb(trees):
     local = trees[0]
     paths = [put(local, "rime_ice.custom.yaml", "patch: {mine: true}\n"),
